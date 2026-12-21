@@ -1,0 +1,14 @@
+ALPHA HARNESS - START HERE
+
+Windows:  double-click  Start-Alpha-Harness.bat
+Mac/Linux: run  ./start.sh
+
+First start takes a few minutes: it installs "uv", which downloads Python 3.14
+and the app's packages. After that it starts in seconds and opens your browser
+at http://127.0.0.1:8000. Sign in with your BRAIN account.
+
+Keep the black window open while you work; close it to stop the app.
+Your data stays on your computer. To update, replace this folder (keep your data
+folder: %LOCALAPPDATA%\AlphaHarness on Windows).
+
+Prefer a normal installed app with a desktop icon? See WINDOWS-INSTALLER.md.

@@ -1,0 +1,134 @@
+# Builds the Windows installer for THIS repository (a fork carrying the Intelligence upgrade).
+#
+# Run it from the Actions tab: "windows-installer" > Run workflow > enter a version such as
+# 2026.12.21 (dated, unpadded; add .1 for a second build the same day). It builds the app,
+# publishes a GitHub release holding the installer and the files the installer downloads on its
+# first start, and bakes THIS repository in so the installed app fetches and updates from here,
+# not from the original project.
+#
+# Unlike release.yml it skips the lint/type gate and the macOS and Linux builds: it is the
+# shortest route to a Windows installer. It still builds the UI and the wheel, so a broken build
+# fails here.
+name: windows-installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version, without a leading v (for example 2026.12.21)
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ inputs.version }}
+      TARGET: x86_64-pc-windows-msvc
+      UV_VERSION: "0.12.18"
+      # The installer downloads from, and the in-app updater checks, this repository.
+      ALPHA_HARNESS_DEFAULT_REPOSITORY: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check the version
+        run: |
+          case "$VERSION" in v*|"") echo "::error::give the version without a leading v"; exit 1;; esac
+          echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$' \
+            || { echo "::error::use a dated version such as 2026.12.21"; exit 1; }
+          echo "ALPHA_HARNESS_VERSION=$VERSION" >> "$GITHUB_ENV"
+      - id: uv
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          version: ${{ env.UV_VERSION }}
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+        with:
+          package_json_file: frontend/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: frontend/.node-version
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      # The UI goes into the Python package, so the wheel serves the whole app.
+      - run: cd frontend && pnpm install --frozen-lockfile && pnpm build
+
+      - name: Build the wheel
+        run: |
+          cd backend
+          echo "$GITHUB_REPOSITORY" > src/alpha_harness/repository.txt
+          uv sync --frozen
+          uv version --frozen "$VERSION"
+          uv build --wheel
+          uv export --frozen --no-dev --no-emit-project -o dist/constraints.txt
+          set -- dist/*.whl
+          [ "$#" -eq 1 ] || { echo "::error::expected one wheel, found: $*"; exit 1; }
+          echo "ALPHA_HARNESS_WHEEL_SHA256=$(sha256sum "$1" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: frontend/.node-version
+          cache: pnpm
+          cache-dependency-path: desktop/pnpm-lock.yaml
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+        with:
+          package_json_file: desktop/package.json
+      - run: |
+          cd desktop/src-tauri
+          rustup toolchain install
+          rustup target add "$TARGET"
+
+      - name: Bundle uv
+        env:
+          UV_PATH: ${{ steps.uv.outputs.uv-path }}
+        run: |
+          cd desktop/src-tauri
+          mkdir -p binaries
+          cp "${UV_PATH%.exe}.exe" "binaries/alpha-harness-uv-$TARGET.exe"
+          "./binaries/alpha-harness-uv-$TARGET.exe" --version
+
+      - name: Build the installer
+        run: |
+          IFS=. read -r year month day second <<<"$VERSION"
+          printf '{"version": "%s"}\n' "$year.$month.$day${second:++$second}" > "$RUNNER_TEMP/version.json"
+          pnpm --dir desktop install --frozen-lockfile
+          pnpm --dir desktop exec tauri build --target "$TARGET" --bundles nsis \
+            --config "$RUNNER_TEMP/version.json" -- --locked
+          cp desktop/src-tauri/target/$TARGET/release/bundle/nsis/*-setup.exe AlphaHarness-windows-x64-setup.exe
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-release
+          path: |
+            AlphaHarness-windows-x64-setup.exe
+            backend/dist/*.whl
+            backend/dist/constraints.txt
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-release
+          path: release
+          merge-multiple: true
+      - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
+        with:
+          tag_name: v${{ inputs.version }}
+          target_commitish: ${{ github.sha }}
+          files: |
+            release/AlphaHarness-windows-x64-setup.exe
+            release/backend/dist/*
+            release/*.whl
+            release/constraints.txt
+          body: |
+            Download `AlphaHarness-windows-x64-setup.exe` and install it. Windows warns that it does not recognise the app (it is unsigned): choose **More info**, then **Run anyway**. The first start downloads Python and the app (about 330 MB), then opens in its own window.
