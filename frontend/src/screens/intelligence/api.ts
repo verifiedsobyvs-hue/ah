@@ -28,6 +28,7 @@ export interface AqpSettings {
   minGrade: number
   maxRounds: number
   maxSimilarity: number
+  autoApply: boolean
 }
 
 export interface SpcSettings {
@@ -47,6 +48,10 @@ export interface SpcSettings {
   submitMethod: 'POST' | 'PUT' | 'PATCH'
   submitBody: string
   maxSubmitsPerDay: number
+  mode: 'isin' | 'ticker'
+  checkPrices: boolean
+  minPriced: number
+  autoSubmit: boolean
 }
 
 export interface IntelSettings {
@@ -129,6 +134,16 @@ export interface Insights {
   funnel: { quick: number; full: number; submitted: number; candidates: number; certified: number }
   failures: { check: string; alphas: number; fixable: boolean }[]
   settings: { neutralization: string; region: string; alphas: number; good: number; rate: number }[]
+  certification: {
+    screened: number
+    certified: number
+    screening: number
+    refused: number
+    certifyRate: number | null
+    refusedFor: { reason: string; alphas: number }[]
+    waitingOn: { step: string; alphas: number }[]
+  }
+  learned: Record<string, { neutralization?: string; decay?: number }>
   nearMisses: number
   quickUnverified: number
   themes: Theme[]
@@ -202,27 +217,48 @@ export interface AqpDraft {
   expression: string
   description: string
   chars: number
-  grade: { match: number; uniqueness: number; hypothesis: number; issues: string[] } | null
+  grade: { match: number; uniqueness: number; hypothesis: number; gaps: string[] } | null
+  checks: { terms: number; missing: string[]; missingNumbers: string[]; share: number }
   problems: string[]
   rounds: number
   ok: boolean
+  edited?: boolean
+  similarity?: number
+}
+
+export interface AqpCandidate {
+  alphaId: string
+  expression: string
+  sharpe: number | null
+  osSharpe: number | null
+  testSharpe: number | null
+  selfCorr: number | null
+  score: number
+  describability: number
+  perf: number
+  oos: number | null
+  basis: string
+  notes: string
+  operators: number
+  fields: number
+  state: 'selected' | 'eligible' | 'used' | 'excluded'
+  reason: string
+  family: number
+  hasDraft: boolean
+  draftOk: boolean
 }
 
 export interface AqpState {
   cycle: string
   maxPicks: number
+  region: string
+  fetchedAt: string | null
+  eligible: number
+  used: number
+  suggested: string[]
   drafts: Record<string, AqpDraft>
-  applied: { alphaId: string }[]
-  candidates: {
-    alphaId: string
-    expression: string
-    sharpe: number | null
-    testSharpe: number | null
-    score: number
-    basis: string
-    operators: number
-    fields: number
-  }[]
+  applied: { alphaId: string; at: string }[]
+  candidates: AqpCandidate[]
 }
 
 export interface SpcRun {
@@ -231,7 +267,15 @@ export interface SpcRun {
   thesis: string
   status: 'draft' | 'ready' | 'submitted' | 'scored'
   config: {
-    rounds?: { round: number; problems: string[]; stability: number; menu: number }[]
+    mode?: 'isin' | 'ticker'
+    rounds?: {
+      round: number
+      problems: string[]
+      evidence?: string[]
+      stability: number
+      menu: number
+      priced: number | null
+    }[]
     stability?: number
     tokens?: number
     passed?: boolean
@@ -280,18 +324,50 @@ export const intel = {
     }),
   themes: () => http.get<{ themes: Theme[]; windows: ThemeWindow[] }>(`${B}/themes`),
   aqp: () => http.get<AqpState>(`${B}/aqp`),
-  aqpPrepare: (alphaIds: string[]) =>
-    http.post<{ drafted: number; ready: number }>(`${B}/aqp/prepare`, { alphaIds }),
+  aqpFetch: () => http.post<{ fetched: number; at: string; region: string }>(`${B}/aqp/fetch`),
+  aqpPrepare: (alphaIds: string[], refresh = true) =>
+    http.post<{ drafted: number; ready: number; picked: string[] }>(`${B}/aqp/prepare`, {
+      alphaIds,
+      refresh,
+    }),
+  aqpEdit: (alphaId: string, text: string) =>
+    http.post<AqpDraft>(`${B}/aqp/edit`, { alphaId, text }),
+  aqpCheck: (alphaIds: string[]) =>
+    http.post<{ ok: boolean; errors: string[] }>(`${B}/aqp/check`, { alphaIds }),
   aqpApply: (alphaIds: string[]) =>
     http.post<{ applied: string[] }>(`${B}/aqp/apply`, { alphaIds, confirm: true }),
+  aqpUntag: (alphaIds: string[], restore: boolean) =>
+    http.post<{ removed: string[] }>(`${B}/aqp/untag`, { alphaIds, restore, confirm: true }),
+  spcDraft: (
+    brief: { theme: string; nStocks: number; style: string; notes: string },
+    run: boolean,
+  ) =>
+    http.post<SpcRun & { run: { passed: boolean; error?: string } | null }>(`${B}/spc/draft`, {
+      ...brief,
+      run,
+    }),
+  spcThemes: (count: number, hint: string) =>
+    http.post<{ ideas: { theme: string; why: string }[] }>(`${B}/spc/themes`, { count, hint }),
+  spcPreview: (id: number) =>
+    http.get<{
+      request: { method: string; path: string; body: unknown } | null
+      problems: string[]
+      canSubmit: boolean
+      usedToday: number
+      autoSubmit: boolean
+    }>(`${B}/spc/${id}/preview`),
   spcList: () => http.get<SpcList>(`${B}/spc`),
   spcGet: (id: number) => http.get<SpcRun>(`${B}/spc/${id}`),
   spcNew: (name: string, thesis: string, nPicks: number | null) =>
     http.post<SpcRun>(`${B}/spc`, { name, thesis, nPicks }),
   spcRun: (id: number) =>
-    http.post<{ passed: boolean; picks: number; chars: number; tokens: number }>(
-      `${B}/spc/${id}/run`,
-    ),
+    http.post<{
+      passed: boolean
+      picks: number
+      chars: number
+      tokens: number
+      autoSubmit?: { submitted?: boolean; reason?: string }
+    }>(`${B}/spc/${id}/run`),
   spcPackage: (id: number) =>
     http.get<{ prompt: string; pairs: string; csv: string }>(`${B}/spc/${id}/package`),
   spcSubmit: (id: number) =>

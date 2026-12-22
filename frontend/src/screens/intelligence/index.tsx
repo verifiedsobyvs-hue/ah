@@ -121,6 +121,35 @@ function Controls({ settings }: { settings: IntelSettings }) {
           Plan around pyramids
         </div>
       </div>
+      {draft.mode === 'auto' && (
+        <div className="flex flex-col gap-2 rounded-md border border-hairline bg-surface-2 p-3">
+          <p className="text-body-compact text-ink-subtle">
+            In full automation every round also finishes the work that needs no simulations. Each of
+            these is off until you turn it on:
+          </p>
+          <div className="flex flex-wrap items-center gap-6">
+            <div className="flex items-center gap-2 text-body text-ink">
+              <Switch
+                aria-label="Tag AQP automatically"
+                checked={draft.aqp.autoApply}
+                onChange={(autoApply) => set({ aqp: { ...draft.aqp, autoApply } })}
+              />
+              Write and tag AQP picks (can be undone)
+            </div>
+            <div className="flex items-center gap-2 text-body text-ink">
+              <Switch
+                aria-label="Submit SPC automatically"
+                checked={draft.spc.autoSubmit}
+                onChange={(autoSubmit) => set({ spc: { ...draft.spc, autoSubmit } })}
+              />
+              Submit SPC entries that pass every gate
+            </div>
+          </div>
+          <p className="text-body-compact text-ink-subtle">
+            Alphas are never submitted by the app. That stays your click on BRAIN.
+          </p>
+        </div>
+      )}
       {draft.mode === 'auto' && draft.autopilot && (
         <Notice tone="warn" title="Full automation is on">
           The planner will start simulations without asking, up to{' '}
@@ -362,6 +391,58 @@ export function IntelligenceScreen() {
             </li>
           ))}
         </ul>
+      </Panel>
+
+      <Panel
+        title="Why alphas do not certify"
+        description="Of the alphas BRAIN has been asked about, where they stop on the way to submittable."
+        bodyClassName="grid gap-4 p-4 lg:grid-cols-2"
+      >
+        {!insights.data?.certification.screened ? (
+          <Empty title="Nothing screened yet" />
+        ) : (
+          <>
+            <div className="flex flex-col gap-1.5">
+              <p className="text-body text-ink">
+                {fmt.int(insights.data.certification.certified)} certified of{' '}
+                {fmt.int(insights.data.certification.screened)} screened (
+                {fmt.pct(insights.data.certification.certifyRate, 0)});{' '}
+                {fmt.int(insights.data.certification.refused)} refused,{' '}
+                {fmt.int(insights.data.certification.screening)} still screening.
+              </p>
+              {insights.data.certification.refusedFor.map((x) => (
+                <div key={x.reason} className="flex justify-between text-body-compact">
+                  <span className="text-ink-muted">{x.reason}</span>
+                  <span className="num text-ink">{fmt.int(x.alphas)}</span>
+                </div>
+              ))}
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <p className="text-body text-ink">Waiting on</p>
+              {insights.data.certification.waitingOn.length === 0 && (
+                <p className="text-body-compact text-ink-subtle">Nothing: every step is done.</p>
+              )}
+              {insights.data.certification.waitingOn.map((x) => (
+                <div key={x.step} className="flex justify-between text-body-compact">
+                  <span className="text-ink-muted">{x.step.replaceAll('_', ' ')}</span>
+                  <span className="num text-ink">{fmt.int(x.alphas)}</span>
+                </div>
+              ))}
+              {Object.keys(insights.data.learned).length > 0 && (
+                <p className="mt-2 text-body-compact text-ink-subtle">
+                  The planner now uses your best settings:{' '}
+                  {Object.entries(insights.data.learned)
+                    .map(
+                      ([region, v]) =>
+                        `${region} ${[v.neutralization, v.decay ? `decay ${v.decay}` : ''].filter(Boolean).join(', ')}`,
+                    )
+                    .join('; ')}
+                  .
+                </p>
+              )}
+            </div>
+          </>
+        )}
       </Panel>
 
       <div className="grid gap-4 lg:grid-cols-2">

@@ -89,6 +89,11 @@ def for_field(
     return [(n, t.format(x=x)) for n, t in FIELD_TEMPLATES if not only or n in only]
 
 
+def operators_in(expression: str) -> list[str]:
+    """Names called like a function in the expression, sorted and without repeats."""
+    return sorted({m.group(1) for m in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", expression or "")})
+
+
 def fields_in(expression: str) -> set[str]:
     """Names in an expression that are neither operators (followed by ``(``) nor keywords."""
     out: set[str] = set()

@@ -53,6 +53,9 @@ class AqpSettings(Out):
     max_rounds: int = Field(default=2, ge=0, le=5)
     #: The picked alphas' descriptions must be at least this different from each other.
     max_similarity: float = Field(default=0.55, ge=0.1, le=1.0)
+    #: Off by default. On, with the planner in ``auto`` mode: descriptions that passed every check
+    #: are written to BRAIN and tagged without a confirmation click. Each can be undone.
+    auto_apply: bool = False
 
 
 class SpcSettings(Out):
@@ -80,6 +83,16 @@ class SpcSettings(Out):
     submit_method: Literal["POST", "PUT", "PATCH"] = "POST"
     submit_body: str = '{"prompt": "{prompt}", "name": "{name}"}'
     max_submits_per_day: int = Field(default=1, ge=1, le=20)
+    #: ``isin``: the model picks from a menu of verified ISIN|MIC instruments (BRAIN's article on
+    #: invented identifiers). ``ticker``: it names companies and tickers freely, as the reference
+    #: app does, and every ticker is checked for prices on Yahoo Finance.
+    mode: Literal["isin", "ticker"] = "isin"
+    check_prices: bool = True
+    #: Share of the tickers that must have Yahoo prices (ticker mode).
+    min_priced: float = Field(default=0.9, ge=0.0, le=1.0)
+    #: Off by default. On: an entry that passed every gate is submitted at once, without the
+    #: confirmation click (still capped per day, and never twice).
+    auto_submit: bool = False
 
 
 class OsmosisSettings(Out):

@@ -118,7 +118,14 @@ async def expression_fields(state: AppState) -> Counter[str]:
 
 
 async def theme_alphas(
-    state: AppState, theme: str, *, region: str, delay: int, universe: str, limit: int = 120
+    state: AppState,
+    theme: str,
+    *,
+    region: str,
+    delay: int,
+    universe: str,
+    limit: int = 120,
+    learned: dict[str, Any] | None = None,
 ) -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
     """``(expression, settings, why)`` for fields in a theme you have not yet used, least
     crowded first. Each field gets each template once: different mechanisms, not variants."""
@@ -131,7 +138,13 @@ async def theme_alphas(
     used = await expression_fields(state)
     fields = [r for r in rows if theme in parse_themes(r["themes"]) and used[r["field_id"]] == 0]
     fields.sort(key=lambda r: ((r["alpha_count"] or 0), (r["user_count"] or 0)))
-    base = {"region": region, "delay": delay, "universe": universe, **templates.DEFAULT_SETTINGS}
+    base = {
+        "region": region,
+        "delay": delay,
+        "universe": universe,
+        **templates.DEFAULT_SETTINGS,
+        **(learned or {}),
+    }
     out: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
     for r in fields:
         for name, expr in templates.for_field(r["field_id"], r["field_type"]):

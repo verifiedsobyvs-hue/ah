@@ -7,6 +7,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
+from ..brain.errors import BrainError
 from ..db.models import AlphaCertificate, IntelEvent, IntelTask, SpcRun
 from ..intel import analysis, aqp, genius, kv, spc, themes
 from ..intel import planner as planning
@@ -141,6 +142,8 @@ async def insights(state: State) -> dict[str, Any]:
         },
         "failures": await analysis.failure_histogram(state),
         "settings": await analysis.setting_effectiveness(state),
+        "certification": await analysis.certification_funnel(state),
+        "learned": await analysis.learned_settings(state),
         "nearMisses": len(nm),
         "quickUnverified": len(await analysis.quick_unverified(state, 200)),
         "themes": (await themes.scan(state))[:20],
@@ -240,24 +243,67 @@ async def aqp_state(state: State) -> dict[str, Any]:
 
 class AqpPrepare(BaseModel):
     alpha_ids: list[str] = Field(default_factory=list, alias="alphaIds")
+    refresh: bool = True
 
     model_config = {"populate_by_name": True}
+
+
+@router.post("/aqp/fetch")
+async def aqp_fetch(state: State) -> dict[str, Any]:
+    """Read your submitted alphas of the AQP region from BRAIN (read-only)."""
+    try:
+        return await aqp.fetch(state)
+    except BrainError as exc:
+        raise refuse(502, "brain", exc.message) from exc
 
 
 @router.post("/aqp/prepare")
 async def aqp_prepare(body: AqpPrepare, state: State) -> dict[str, Any]:
     cfg = (await intel_settings.load(state.db)).aqp
     try:
-        return await aqp.prepare(state, aqp.current_cycle(cfg.tag_prefix), body.alpha_ids or None)
+        return await aqp.prepare(
+            state, aqp.current_cycle(cfg.tag_prefix), body.alpha_ids or None, refresh=body.refresh
+        )
     except NoModel as exc:
         raise refuse(409, "no_model", str(exc)) from exc
+    except ValueError as exc:
+        raise refuse(409, "cannot_prepare", str(exc)) from exc
+
+
+class AqpEdit(BaseModel):
+    alpha_id: str = Field(alias="alphaId")
+    text: str
+
+    model_config = {"populate_by_name": True}
+
+
+@router.post("/aqp/edit")
+async def aqp_edit(body: AqpEdit, state: State) -> dict[str, Any]:
+    """Check text you edited by hand against the same pre-checks (no assistant call)."""
+    cfg = (await intel_settings.load(state.db)).aqp
+    try:
+        return await aqp.edit(state, aqp.current_cycle(cfg.tag_prefix), body.alpha_id, body.text)
+    except ValueError as exc:
+        raise refuse(409, "cannot_edit", str(exc)) from exc
 
 
 class AqpApply(BaseModel):
     alpha_ids: list[str] = Field(alias="alphaIds")
     confirm: bool = False
+    restore: bool = False
 
     model_config = {"populate_by_name": True}
+
+
+@router.post("/aqp/check")
+async def aqp_check(body: AqpApply, state: State) -> dict[str, Any]:
+    """Every reason the batch could not be applied, judged on BRAIN's current copy. Writes nothing."""
+    cfg = (await intel_settings.load(state.db)).aqp
+    try:
+        errors = await aqp.validate(state, aqp.current_cycle(cfg.tag_prefix), body.alpha_ids)
+    except BrainError as exc:
+        raise refuse(502, "brain", exc.message) from exc
+    return {"ok": not errors, "errors": errors}
 
 
 @router.post("/aqp/apply")
@@ -271,6 +317,21 @@ async def aqp_apply(body: AqpApply, state: State) -> dict[str, Any]:
         return await aqp.apply(state, aqp.current_cycle(cfg.tag_prefix), body.alpha_ids)
     except ValueError as exc:
         raise refuse(409, "cannot_apply", str(exc)) from exc
+    except BrainError as exc:
+        raise refuse(502, "brain", exc.message) from exc
+
+
+@router.post("/aqp/untag")
+async def aqp_untag(body: AqpApply, state: State) -> dict[str, Any]:
+    if not body.confirm:
+        raise refuse(422, "confirm", "Removing the tag on BRAIN needs your confirmation.")
+    cfg = (await intel_settings.load(state.db)).aqp
+    try:
+        return await aqp.untag(
+            state, aqp.current_cycle(cfg.tag_prefix), body.alpha_ids, restore=body.restore
+        )
+    except BrainError as exc:
+        raise refuse(502, "brain", exc.message) from exc
 
 
 # -- SPC --------------------------------------------------------------------
@@ -341,6 +402,48 @@ async def spc_new(body: SpcNew, state: State) -> dict[str, Any]:
         return _spc(row)
 
 
+class SpcThemes(BaseModel):
+    count: int = Field(default=5, ge=1, le=10)
+    hint: str = ""
+
+
+@router.post("/spc/themes")
+async def spc_themes(body: SpcThemes, state: State) -> dict[str, Any]:
+    """Theme ideas from the assistant. Nothing is filed."""
+    try:
+        return {"ideas": await spc.suggest_themes(state, body.count, body.hint)}
+    except NoModel as exc:
+        raise refuse(409, "no_model", str(exc)) from exc
+
+
+class SpcDraft(BaseModel):
+    theme: str = ""
+    n_stocks: int = Field(default=20, ge=1, le=500, alias="nStocks")
+    style: str = "long"
+    notes: str = ""
+    run: bool = False
+
+    model_config = {"populate_by_name": True}
+
+
+@router.post("/spc/draft")
+async def spc_draft(body: SpcDraft, state: State) -> dict[str, Any]:
+    """The assistant writes the title and thesis from a short brief and files the entry. With
+    ``run`` it also builds, tests and gates it in the same call."""
+    try:
+        made = await spc.create_from_brief(
+            state,
+            spc.Brief(theme=body.theme, n_stocks=body.n_stocks, style=body.style, notes=body.notes),
+            run_it=body.run,
+        )
+    except NoModel as exc:
+        raise refuse(409, "no_model", str(exc)) from exc
+    except ValueError as exc:
+        raise refuse(409, "cannot_draft", str(exc)) from exc
+    async with state.db.session() as session:
+        return {**_spc(await session.get(SpcRun, made["id"])), "run": made["run"]}
+
+
 @router.get("/spc/{spc_id}")
 async def spc_get(spc_id: int, state: State) -> dict[str, Any]:
     async with state.db.session() as session:
@@ -379,6 +482,14 @@ async def spc_submit(spc_id: int, body: SpcSubmit, state: State) -> dict[str, An
         return await spc.submit(state, spc_id, confirm=body.confirm)
     except ValueError as exc:
         raise refuse(409, "cannot_submit", str(exc)) from exc
+    except BrainError as exc:
+        raise refuse(502, "brain", exc.message) from exc
+
+
+@router.get("/spc/{spc_id}/preview")
+async def spc_preview(spc_id: int, state: State) -> dict[str, Any]:
+    """The exact request a submit would send, and what would stop it. Sends nothing."""
+    return await spc.preview(state, spc_id)
 
 
 class SpcMark(BaseModel):

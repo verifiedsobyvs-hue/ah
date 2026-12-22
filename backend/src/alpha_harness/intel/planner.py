@@ -62,6 +62,8 @@ class Planner:
         self.last_run: str | None = None
         #: Rates adopted from your own record (see ``backtest.adopt``), by kind.
         self.priors: dict[str, float] = {}
+        #: Settings that have worked best for you, by market (see ``analysis.learned_settings``).
+        self.learned: dict[str, dict[str, Any]] = {}
 
     # -- lifecycle -------------------------------------------------------
 
@@ -176,11 +178,19 @@ class Planner:
         scopes.sort(key=lambda s: (-s["pyramidValue"], -s["mine"], -s["fields"]))
         return scopes
 
+    def _base(self, region: str) -> dict[str, Any]:
+        """Default settings, replaced by what has worked best for you in this market."""
+        return {**templates.DEFAULT_SETTINGS, **getattr(self, "learned", {}).get(region, {})}
+
     async def propose(self) -> list[IntelTask]:
         """Run the analysis and store every new proposal. Returns the ones just created."""
         async with self._lock:
             cfg = await intel_settings.load(self.state.db)
             self.priors = await kv.get(self.state.db, "intel:priors", {})
+            try:
+                self.learned = await analysis.learned_settings(self.state)
+            except Exception:  # noqa: BLE001 - learning is an extra; defaults still work
+                self.learned = {}
             record = await self.track_record()
             known = await analysis.known_keys(self.state)
             proposals: list[dict[str, Any]] = []
@@ -252,7 +262,7 @@ class Planner:
                     proposals.append(
                         self._p(
                             "classic_library",
-                            f"Test {len(classics)} classic price-volume ideas in {scope['region']} "
+                            f"Test {len(classics)} classic price-volume ideas in {scope["region"]} "
                             f"D{scope['delay']} {scope['universe']}",
                             "Reversal, momentum, VWAP gap, range position, volatility and liquidity ideas "
                             "you have not run. Crowded, so self-correlation decides them; each is a base "
@@ -261,7 +271,7 @@ class Planner:
                             len(classics),
                             "planner",
                             record,
-                            key=f"classic:{scope['region']}{scope['delay']}{scope['universe']}:"
+                            key=f"classic:{scope["region"]}{scope['delay']}{scope['universe']}:"
                             + str(len(classics)),
                         )
                     )
@@ -296,7 +306,7 @@ class Planner:
                     proposals.append(
                         self._p(
                             "explore_fields",
-                            f"Explore {len(fields)} unused field(s) in {scope['region']} "
+                            f"Explore {len(fields)} unused field(s) in {scope["region"]} "
                             f"D{scope['delay']} {scope['universe']}",
                             "Fields none of your alphas read, ranked by pyramid multiplier and how few "
                             "consultants have used them: new data is what breaks self-correlation.",
@@ -304,12 +314,13 @@ class Planner:
                             len(items),
                             "planner",
                             record,
-                            key=f"explore:{scope['region']}{scope['delay']}{scope['universe']}:"
+                            key=f"explore:{scope["region"]}{scope['delay']}{scope['universe']}:"
                             + ",".join(fields)[:120],
                         )
                     )
 
-            for theme in (await themes.scan(self.state))[:6]:
+            scanned = await themes.scan(self.state)
+            for theme in scanned[:6]:
                 if theme["coverage"] >= 0.5 or len(proposals) > 14:
                     continue
                 built = await themes.theme_alphas(
@@ -319,6 +330,7 @@ class Planner:
                     delay=theme["delay"],
                     universe=theme["universe"],
                     limit=min(cfg.task_size, 60),
+                    learned=self.learned.get(theme["region"]),
                 )
                 items = [(e, s, f"{why['field']} / {why['template']}") for e, s, why in built]
                 if items:
@@ -353,6 +365,25 @@ class Planner:
                         "aqp",
                         record,
                         key=f"aqp:{cycle}",
+                    )
+                )
+
+            from . import spc
+
+            if scanned and not await spc.has_recent(self.state):
+                top = scanned[0]
+                proposals.append(
+                    self._p(
+                        "spc_draft",
+                        f"Draft an SPC entry on '{top['theme']}'",
+                        "No SPC entry was started in the last two weeks. The assistant writes a thesis on "
+                        "your strongest open theme, tests it, and gates it. It is only submitted if you "
+                        "confirm on the SPC screen (or switched on automatic submission there).",
+                        {"theme": top["theme"]},
+                        0,
+                        "spc",
+                        record,
+                        key=f"spc:{top['theme']}",
                     )
                 )
 
@@ -498,7 +529,7 @@ class Planner:
                 "region": t["region"],
                 "delay": t["delay"],
                 "universe": universe,
-                **templates.DEFAULT_SETTINGS,
+                **self._base(t["region"]),
             }
             picked.append(t)
             for r in fresh:
@@ -539,7 +570,7 @@ class Planner:
             "region": scope["region"],
             "delay": scope["delay"],
             "universe": scope["universe"],
-            **templates.DEFAULT_SETTINGS,
+            **self._base(scope["region"]),
         }
         # Six different shapes per field: level, change, peer-relative, reversion, trend, surprise.
         shapes = ("level", "change", "peer", "reversion", "trend", "surprise")
@@ -566,7 +597,7 @@ class Planner:
             "region": scope["region"],
             "delay": scope["delay"],
             "universe": scope["universe"],
-            **templates.DEFAULT_SETTINGS,
+            **self._base(scope["region"]),
         }
         known = await analysis.known_keys(self.state)
         out = []
@@ -656,7 +687,15 @@ class Planner:
 
             return await aqp.prepare(self.state, str(params["cycle"]))
         if kind == "spc_draft":
-            return {"note": "Open the SPC screen to build the menu and draft the entry."}
+            from . import spc
+
+            cfg_spc = (await intel_settings.load(self.state.db)).spc
+            made = await spc.create_from_brief(
+                self.state,
+                spc.Brief(theme=str(params["theme"]), n_stocks=cfg_spc.n_picks),
+                run_it=True,
+            )
+            return {"spcId": made["id"], "passed": bool((made["run"] or {}).get("passed"))}
         items = [(i["e"], i["s"]) for i in params.get("items", [])]
         return await self._simulate(items)
 
@@ -800,7 +839,53 @@ class Planner:
                 room -= t.cost
         for tid, why in skipped:
             await self.log("info", "guardrail", f"Task {tid} not started: {why}.")
-        return {"started": started, "skipped": [s[0] for s in skipped]}
+        finished = await self.finish(cfg) if cfg.mode == "auto" else []
+        return {"started": started, "skipped": [s[0] for s in skipped], "finished": finished}
+
+    async def finish(self, cfg: intel_settings.IntelSettings) -> list[str]:
+        """The last step of the work that needs no simulations, in full autopilot: tag the AQP
+        descriptions that passed every check and submit the SPC entries that passed every gate.
+        Each is a separate switch that is off until you turn it on. An alpha is never submitted."""
+        from . import aqp, spc
+
+        done: list[str] = []
+        if cfg.aqp.auto_apply:
+            cycle = aqp.current_cycle(cfg.aqp.tag_prefix)
+            try:
+                kept = await kv.get(self.state.db, f"aqp:{cycle}", {"drafts": {}, "applied": []})
+                tagged = {a["alphaId"] for a in kept["applied"]}
+                room = cfg.aqp.max_picks - len(tagged)
+                ready = [k for k, d in kept["drafts"].items() if d["ok"] and k not in tagged][:room]
+                if ready:
+                    errors = await aqp.validate(self.state, cycle, ready)
+                    if errors:
+                        await self.log("warn", "aqp", "Not tagged: " + " ".join(errors[:3])[:280])
+                    else:
+                        res = await aqp.apply(self.state, cycle, ready)
+                        done.append(f"aqp:{','.join(res['applied'])}")
+                        await self.log("info", "aqp", f"Tagged {len(ready)} alpha(s) with {cycle}.")
+            except Exception as exc:  # noqa: BLE001 - one step failing never stops the round
+                await self.log("error", "aqp", f"Automatic AQP step failed: {exc}"[:300])
+        if cfg.spc.auto_submit:
+            try:
+                from sqlalchemy import select as _select
+
+                from ..db.models import SpcRun
+
+                async with self.state.db.session() as session:
+                    ids = list(
+                        await session.scalars(_select(SpcRun.id).where(SpcRun.status == "ready"))
+                    )
+                for spc_id in ids:
+                    check = await spc.preview(self.state, spc_id)
+                    if not check["canSubmit"]:
+                        break  # the daily cap, or the endpoint is not set up
+                    await spc.submit(self.state, spc_id, confirm=True)
+                    done.append(f"spc:{spc_id}")
+                    await self.log("info", "spc", f"Submitted SPC entry {spc_id}.")
+            except Exception as exc:  # noqa: BLE001
+                await self.log("error", "spc", f"Automatic SPC submit failed: {exc}"[:300])
+        return done
 
 
 def _aware(value: Any) -> Any:

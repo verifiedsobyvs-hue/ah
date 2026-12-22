@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from . import pnl, templates
-from .aqp import operators_in
 
 if TYPE_CHECKING:
     from ..state import AppState
@@ -30,7 +29,7 @@ def idea_key(expression: str) -> str:
 
 
 def _shape(expression: str) -> tuple[frozenset[str], frozenset[str]]:
-    return frozenset(templates.fields_in(expression)), frozenset(operators_in(expression))
+    return frozenset(templates.fields_in(expression)), frozenset(templates.operators_in(expression))
 
 
 class _Find:
